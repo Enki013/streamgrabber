@@ -84,3 +84,7 @@ def ensure_binary_available(name: str) -> str:
     if not path:
         raise MissingDependencyError(name)
     return path
+
+
+class StreamUnavailableError(RuntimeError):
+    """Raised when an upstream stream provider does not return a playable stream URL."""

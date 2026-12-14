@@ -16,12 +16,12 @@ from rich.table import Table
 from .detector import capture_streams
 from .doctor import check_url_like, run_doctor_checks
 from .downloader import build_streamlink_command, build_ytdlp_command, ensure_parent, run_command, run_command_with_retries
-from .exceptions import MissingDependencyError, ensure_binary_available, get_platform_doctor_tip
+from .exceptions import MissingDependencyError, StreamUnavailableError, ensure_binary_available, get_platform_doctor_tip
 from .manifest import choose_variant, parse_master_playlist
 from .models import Capture, DEFAULT_USER_AGENT
 from .muxer import mux
 from .naming import output_path_from_title
-from .resolver import normalize_input_url
+from .resolver import extract_imdb_id, normalize_input_url
 from .subtitles import (
     choose_best_subtitle,
     choose_default_subtitle,
@@ -31,7 +31,14 @@ from .subtitles import (
     search_subtitles,
 )
 from .subsync import prepare_subtitle_for_mux
-from .vaplayer import episode_info, episode_output_name, episodes_for_season, movie_output_name, parse_media_id_from_url
+from .vaplayer import (
+    episode_info,
+    episode_output_name,
+    episodes_for_season,
+    movie_output_name,
+    parse_media_id_from_url,
+    require_stream_url,
+)
 
 app = typer.Typer(help="Capture web streams and download them with preserved browser headers.")
 console = Console()
@@ -89,6 +96,7 @@ def main(
     episode: int | None = typer.Option(None, "--episode", help="TV episode number for supported players"),
     all_episodes: bool = typer.Option(False, "--all-episodes", help="Download all episodes in --season when supported"),
     subtitle_lang: str | None = typer.Option(None, "--subtitle-lang", "--sub-lang", help="Download and mux best matching subtitle language, e.g. tr/tur/turkish"),
+    imdb: str | None = typer.Option(None, "--imdb", help="IMDb ID (e.g. tt0096895) for OpenSubtitles lookup in direct page URL mode"),
     sync_subtitles: bool = typer.Option(True, "--sync-subtitles/--no-sync-subtitles", help="Auto-sync downloaded subtitles to the video audio with ffsubsync"),
     subtitle_offset: float = typer.Option(0.0, "--subtitle-offset", help="Apply an extra fixed subtitle offset in seconds after/while syncing; negative = earlier"),
     subtitle_sync_max_duration: int | None = typer.Option(None, "--subtitle-sync-max-duration", help="Limit ffsubsync analysis duration in seconds for faster tests"),
@@ -100,6 +108,12 @@ def main(
     if url == "doctor":
         run_doctor()
         return
+    imdb_id: str | None = None
+    if imdb:
+        imdb_id = extract_imdb_id(imdb)
+        if not imdb_id:
+            console.print(f"[red]Invalid IMDb ID:[/red] {imdb}")
+            raise typer.Exit(2)
     original_url = url
     try:
         url = normalize_input_url(url)
@@ -118,12 +132,33 @@ def main(
     try:
         if url != original_url:
             console.print(f"[cyan]Resolved:[/cyan] {original_url} -> {url}")
-        if episodes or season is not None or episode is not None or all_episodes or "/embed/movie/" in url:
+        if episodes or season is not None or episode is not None or all_episodes or "/embed/movie/" in url or "/embed/tv/" in url:
             run_vaplayer_mode(url, episodes, season, episode, all_episodes, quality, output, duration, print_command, list_only, subtitle_lang, sync_subtitles, subtitle_offset, subtitle_sync_max_duration, download_retries, stop_on_error)
             return
-        asyncio.run(_main(url, list_only, print_command, quality, output, downloader, duration, headed, no_fallback, timeout))
+        asyncio.run(
+            _main(
+                url,
+                list_only,
+                print_command,
+                quality,
+                output,
+                downloader,
+                duration,
+                headed,
+                no_fallback,
+                timeout,
+                imdb_id=imdb_id,
+                subtitle_lang=subtitle_lang,
+                sync_subtitles=sync_subtitles,
+                subtitle_offset=subtitle_offset,
+                subtitle_sync_max_duration=subtitle_sync_max_duration,
+            )
+        )
     except MissingDependencyError as exc:
         console.print(f"[bold red]Missing dependency error:[/bold red]\n{exc}")
+        raise typer.Exit(1)
+    except StreamUnavailableError as exc:
+        console.print(f"[bold red]Stream unavailable:[/bold red] {exc}")
         raise typer.Exit(1)
 
 
@@ -146,8 +181,12 @@ def run_vaplayer_mode(
     stop_on_error: bool,
 ) -> None:
     media_type, media_id = parse_media_id_from_url(url)
+    if media_type == "tv" and not episodes and not all_episodes and not list_only and (season is None or episode is None):
+        console.print("[red]TV series URLs require --episodes, --list, --season N --episode N, or --season N --all-episodes.[/red]")
+        raise typer.Exit(2)
+
     base = episode_info(media_id, media_type)
-    if episodes:
+    if episodes or (media_type == "tv" and list_only and not all_episodes and (season is None or episode is None)):
         print_summary({"media_id": media_id, "media_type": media_type, "title": base.title, "episodes": base.eps})
         return
 
@@ -162,7 +201,8 @@ def run_vaplayer_mode(
                 "output": str(out),
             })
             return
-        download_episode_stream(base.stream_urls[0], out, quality, duration, print_command, subtitle_lang=subtitle_lang, imdb_id=media_id, media_type=media_type, title=base.title, file_name=base.file_name, default_subs=base.default_subs, sync_subtitles=sync_subtitles, subtitle_offset=subtitle_offset, subtitle_sync_max_duration=subtitle_sync_max_duration, download_retries=download_retries)
+        stream_url = require_stream_url(base)
+        download_episode_stream(stream_url, out, quality, duration, print_command, subtitle_lang=subtitle_lang, imdb_id=media_id, media_type=media_type, title=base.title, file_name=base.file_name, default_subs=base.default_subs, sync_subtitles=sync_subtitles, subtitle_offset=subtitle_offset, subtitle_sync_max_duration=subtitle_sync_max_duration, download_retries=download_retries)
         return
 
     if media_type != "tv":
@@ -177,14 +217,18 @@ def run_vaplayer_mode(
         if list_only:
             print_summary({"title": base.title, "season": season, "episodes": eps})
             return
+        if not eps:
+            console.print(f"[red]No episodes found for season {season}.[/red]")
+            raise typer.Exit(2)
         target_dir = output if output and output.suffix == "" else Path.cwd()
         failures: list[tuple[int, str]] = []
         for ep in eps:
             info = episode_info(media_id, media_type, season, ep)
             out = target_dir / episode_output_name(info.title, season, ep, info.file_name)
             try:
+                stream_url = require_stream_url(info)
                 download_episode_stream(
-                    info.stream_urls[0],
+                    stream_url,
                     out,
                     quality,
                     duration,
@@ -201,7 +245,7 @@ def run_vaplayer_mode(
                     subtitle_offset=subtitle_offset,
                     subtitle_sync_max_duration=subtitle_sync_max_duration,
                     download_retries=download_retries,
-                    stream_url_refresh=lambda ep=ep: episode_info(media_id, media_type, season, ep).stream_urls[0],
+                    stream_url_refresh=lambda ep=ep: require_stream_url(episode_info(media_id, media_type, season, ep)),
                 )
             except MissingDependencyError:
                 raise
@@ -230,7 +274,70 @@ def run_vaplayer_mode(
             "output": str(out),
         })
         return
-    download_episode_stream(info.stream_urls[0], out, quality, duration, print_command, subtitle_lang=subtitle_lang, imdb_id=media_id, media_type=media_type, season=season, episode=episode, title=info.title, file_name=info.file_name, default_subs=info.default_subs, sync_subtitles=sync_subtitles, subtitle_offset=subtitle_offset, subtitle_sync_max_duration=subtitle_sync_max_duration, download_retries=download_retries, stream_url_refresh=lambda: episode_info(media_id, media_type, season, episode).stream_urls[0])
+    stream_url = require_stream_url(info)
+    download_episode_stream(stream_url, out, quality, duration, print_command, subtitle_lang=subtitle_lang, imdb_id=media_id, media_type=media_type, season=season, episode=episode, title=info.title, file_name=info.file_name, default_subs=info.default_subs, sync_subtitles=sync_subtitles, subtitle_offset=subtitle_offset, subtitle_sync_max_duration=subtitle_sync_max_duration, download_retries=download_retries, stream_url_refresh=lambda: require_stream_url(episode_info(media_id, media_type, season, episode)))
+
+
+def _resolve_and_prepare_subtitle(
+    video_path: Path,
+    subtitle_vtt: Path,
+    synced_subtitle_vtt: Path,
+    *,
+    subtitle_lang: str,
+    imdb_id: str,
+    media_type: str | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    title: str = "",
+    file_name: str = "",
+    default_subs: list[dict] | None = None,
+    sync_subtitles: bool = True,
+    subtitle_offset: float = 0.0,
+    subtitle_sync_max_duration: int | None = None,
+) -> Path | None:
+    """Download and optionally sync an IMDb-matched subtitle for muxing."""
+    subtitle_path: Path | None = None
+    default_sub = choose_default_subtitle(default_subs or [], subtitle_lang)
+    if default_sub:
+        console.print(f"[green]Downloading default subtitle[/green] {default_sub.get('lang') or default_sub.get('code')}")
+        subtitle_path = download_default_subtitle_as_vtt(default_sub, subtitle_vtt)
+    else:
+        console.print(f"[green]Searching subtitles[/green] lang={language_to_opensubtitles_id(subtitle_lang)}")
+        candidates = search_subtitles(
+            imdb_id,
+            subtitle_lang,
+            season=season if media_type == "tv" else None,
+            episode=episode if media_type == "tv" else None,
+        )
+        selected = choose_best_subtitle(
+            candidates,
+            title=title,
+            file_name=file_name,
+            season=season if media_type == "tv" else None,
+            episode=episode if media_type == "tv" else None,
+        )
+        if selected:
+            console.print(f"[green]Downloading subtitle[/green] {selected.get('SubFileName') or selected.get('MovieReleaseName')}")
+            subtitle_path = download_subtitle_as_vtt(selected, subtitle_vtt)
+        else:
+            console.print(f"[yellow]No subtitle found for language:[/yellow] {subtitle_lang}")
+    if subtitle_path:
+        try:
+            if sync_subtitles:
+                console.print("[green]Syncing subtitles[/green] with video audio via ffsubsync")
+            elif subtitle_offset:
+                console.print(f"[green]Applying subtitle offset[/green] {subtitle_offset:+.3f}s")
+            subtitle_path = prepare_subtitle_for_mux(
+                video_path,
+                subtitle_path,
+                synced_subtitle_vtt,
+                sync=sync_subtitles,
+                offset_seconds=subtitle_offset,
+                max_duration_seconds=subtitle_sync_max_duration,
+            )
+        except Exception as exc:
+            console.print(f"[yellow]Subtitle sync failed; using unsynced subtitle:[/yellow] {exc}")
+    return subtitle_path
 
 
 def download_episode_stream(
@@ -301,46 +408,22 @@ def download_episode_stream(
         )
         subtitle_path: Path | None = None
         if subtitle_lang and imdb_id:
-            default_sub = choose_default_subtitle(default_subs or [], subtitle_lang)
-            if default_sub:
-                console.print(f"[green]Downloading default subtitle[/green] {default_sub.get('lang') or default_sub.get('code')}")
-                subtitle_path = download_default_subtitle_as_vtt(default_sub, subtitle_vtt)
-            else:
-                console.print(f"[green]Searching subtitles[/green] lang={language_to_opensubtitles_id(subtitle_lang)}")
-                candidates = search_subtitles(
-                    imdb_id,
-                    subtitle_lang,
-                    season=season if media_type == "tv" else None,
-                    episode=episode if media_type == "tv" else None,
-                )
-                selected = choose_best_subtitle(
-                    candidates,
-                    title=title,
-                    file_name=file_name,
-                    season=season if media_type == "tv" else None,
-                    episode=episode if media_type == "tv" else None,
-                )
-                if selected:
-                    console.print(f"[green]Downloading subtitle[/green] {selected.get('SubFileName') or selected.get('MovieReleaseName')}")
-                    subtitle_path = download_subtitle_as_vtt(selected, subtitle_vtt)
-                else:
-                    console.print(f"[yellow]No subtitle found for language:[/yellow] {subtitle_lang}")
-            if subtitle_path:
-                try:
-                    if sync_subtitles:
-                        console.print("[green]Syncing subtitles[/green] with video audio via ffsubsync")
-                    elif subtitle_offset:
-                        console.print(f"[green]Applying subtitle offset[/green] {subtitle_offset:+.3f}s")
-                    subtitle_path = prepare_subtitle_for_mux(
-                        video_ts,
-                        subtitle_path,
-                        synced_subtitle_vtt,
-                        sync=sync_subtitles,
-                        offset_seconds=subtitle_offset,
-                        max_duration_seconds=subtitle_sync_max_duration,
-                    )
-                except Exception as exc:
-                    console.print(f"[yellow]Subtitle sync failed; using unsynced subtitle:[/yellow] {exc}")
+            subtitle_path = _resolve_and_prepare_subtitle(
+                video_ts,
+                subtitle_vtt,
+                synced_subtitle_vtt,
+                subtitle_lang=subtitle_lang,
+                imdb_id=imdb_id,
+                media_type=media_type,
+                season=season,
+                episode=episode,
+                title=title,
+                file_name=file_name,
+                default_subs=default_subs,
+                sync_subtitles=sync_subtitles,
+                subtitle_offset=subtitle_offset,
+                subtitle_sync_max_duration=subtitle_sync_max_duration,
+            )
         mux(str(video_ts), str(subtitle_path) if subtitle_path else None, str(output))
         console.print(f"[bold green]Saved:[/bold green] {output}")
 
@@ -388,6 +471,12 @@ async def _main(
     headed: bool,
     no_fallback: bool,
     timeout: int,
+    *,
+    imdb_id: str | None = None,
+    subtitle_lang: str | None = None,
+    sync_subtitles: bool = True,
+    subtitle_offset: float = 0.0,
+    subtitle_sync_max_duration: int | None = None,
 ) -> None:
     console.print("[cyan]Capturing stream URLs with Playwright...[/cyan]")
     captures = await capture_streams(url, timeout_ms=timeout, headless=not headed, user_agent=DEFAULT_USER_AGENT)
@@ -398,6 +487,10 @@ async def _main(
         hls = select_hls(captures)
     if not hls:
         console.print("[red]No HLS/m3u8 stream captured.[/red]")
+        console.print(
+            "[yellow]Hint:[/yellow] the page may require interaction (--headed), a longer --timeout, "
+            "or be protected by DRM / anti-bot gates."
+        )
         raise typer.Exit(1)
 
     user_agent = hls.user_agent
@@ -451,7 +544,9 @@ async def _main(
         )
         if print_command:
             console.print(" ".join(shlex_quote(x) for x in sl_cmd))
-            if subtitle:
+            if subtitle_lang and imdb_id:
+                console.print(f"# subtitle search: imdb={imdb_id} lang={language_to_opensubtitles_id(subtitle_lang)}")
+            elif subtitle:
                 console.print(f"# subtitle: {subtitle.url}")
             console.print(" ".join(shlex_quote(x) for x in ["ffmpeg", "-y", "-i", str(video_ts), "...", str(out)]))
             return
@@ -460,7 +555,19 @@ async def _main(
         ensure_parent(out)
         console.print(f"[green]Downloading {streamlink_quality} with streamlink[/green]")
         run_command(sl_cmd)
-        if subtitle and sub_path:
+        if subtitle_lang and imdb_id:
+            sub_path = _resolve_and_prepare_subtitle(
+                video_ts,
+                tmpdir / "subtitle.vtt",
+                tmpdir / "subtitle.synced.vtt",
+                subtitle_lang=subtitle_lang,
+                imdb_id=imdb_id,
+                title=page_title,
+                sync_subtitles=sync_subtitles,
+                subtitle_offset=subtitle_offset,
+                subtitle_sync_max_duration=subtitle_sync_max_duration,
+            )
+        elif subtitle and sub_path:
             console.print("[green]Downloading subtitle[/green]")
             fetch_file(subtitle.url, sub_path, user_agent=user_agent, referer=subtitle.referer or referer)
         console.print("[green]Muxing MKV with ffmpeg[/green]")

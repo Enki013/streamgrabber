@@ -4,9 +4,11 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .exceptions import StreamUnavailableError
 from .naming import sanitize_filename
 
 STREAMDATA_API = "https://streamdata.vaplayer.ru/api.php"
@@ -50,8 +52,14 @@ def fetch_streamdata(media_id: str, media_type: str, season: int | None = None, 
             "Origin": DEFAULT_REFERER.rstrip("/"),
         },
     )
-    with urlopen(req, timeout=30) as res:
-        return json.loads(res.read().decode("utf-8", "replace"))
+    try:
+        with urlopen(req, timeout=30) as res:
+            return json.loads(res.read().decode("utf-8", "replace"))
+    except (HTTPError, URLError, json.JSONDecodeError) as exc:
+        raise StreamUnavailableError(
+            f"Failed to fetch stream metadata from {STREAMDATA_API} ({exc}). "
+            "If you have a direct page or stream URL, pass that URL instead."
+        ) from exc
 
 
 def episode_output_name(title: str, season: int, episode: int, file_name: str = "") -> str:
@@ -82,3 +90,16 @@ def episode_info(media_id: str, media_type: str, season: int | None = None, epis
 
 def episodes_for_season(info: EpisodeInfo, season: int) -> list[int]:
     return [int(ep) for ep in info.eps.get(str(season), [])]
+
+
+def require_stream_url(info: EpisodeInfo) -> str:
+    """Return the first playable stream URL or raise StreamUnavailableError."""
+    if info.stream_urls:
+        return info.stream_urls[0]
+    label = f" for '{info.title}'" if info.title else ""
+    raise StreamUnavailableError(
+        f"Upstream provider returned no playable stream_urls{label}. "
+        "The stream source (streamdata.vaplayer.ru / streamimdb.ru) may have changed its API "
+        "or gated playback behind browser/captcha verification. "
+        "Pass a direct page or .m3u8 URL (optionally with --imdb and --subtitle-lang) instead."
+    )

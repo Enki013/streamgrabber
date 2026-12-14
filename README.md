@@ -1,8 +1,8 @@
-# Streamgrabber — IMDb/StreamIMDb HLS/M3U8 Video Downloader
+# Streamgrabber — TMDB/Vidora HLS/M3U8 Video Downloader
 
-`streamgrabber` is a Python CLI stream downloader for movies and TV shows. Paste an IMDb, StreamIMDb, embed, or web video URL and it can auto-detect HLS/M3U8/DASH streams, subtitles, seasons, episodes, and mux the download to MKV with `ffmpeg`.
+`streamgrabber` is a Python CLI stream downloader for movies and TV shows. It opens Vidora movie or episode pages, captures their HLS streams, and can download them to MKV with `ffmpeg`.
 
-It is designed for Stream Detector-style workflows where the browser URL may stay fixed while the player internally changes episodes, sources, signed stream URLs, or subtitle tracks.
+It uses a browser to detect HLS requests from Vidora's player and keeps the player request headers when downloading.
 
 If Streamgrabber saves you time, consider giving the repo a star ⭐
 
@@ -31,20 +31,32 @@ After installation, verify it works:
 streamgrabber --help
 ```
 
+## TMDB setup
+
+Vidora requires a numeric TMDB ID. Direct Vidora URLs and numeric TMDB IDs work without a TMDB API credential. IMDb IDs and season listing use TMDB's API, so configure a TMDB Read Access Token:
+
+```bash
+export TMDB_API_READ_ACCESS_TOKEN='your-read-access-token'
+```
+
+You can also set `TMDB_API_KEY` to a TMDB v3 API key. Do not commit either credential to the repository.
+TMDB explains where to create these credentials in its [application authentication guide](https://developer.themoviedb.org/docs/authentication-application).
+
 ## Quick examples
 
 ```bash
-streamgrabber 'https://www.imdb.com/title/tt0096895'
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes --quality 720 --subtitle-lang tr
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --episodes
+streamgrabber 'https://vidora.ac/movie/1623160' --list
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --list
+streamgrabber 'https://www.imdb.com/title/tt3032476' --season 1 --episode 1 --list
 ```
 
 ## What Streamgrabber does
 
-- IMDb / StreamIMDb video downloader for movies and TV series.
+- Vidora video downloader for movies and TV episodes.
 - HLS/M3U8 stream downloader with browser header preservation.
-- Season and episode downloader for fixed-URL players.
-- Subtitle downloader, matcher, syncer, converter, and MKV muxer.
+- Can list and download TV seasons using TMDB metadata.
+- Selects a subtitle language in Vidora's player, captures the requested subtitle file, and muxes it into MKV.
+- Can synchronize the selected subtitle to the downloaded audio with `ffsubsync`.
 - CLI workflow powered by Playwright, streamlink, yt-dlp, ffmpeg, and ffsubsync.
 
 ## Features
@@ -56,10 +68,8 @@ streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --episodes
 - Uses `ffmpeg` to mux output to `.mkv`.
 - Automatically selects **best quality** if you do not pass `--quality`.
 - Automatically generates the output filename if you do not pass `--output`.
-- For supported TV players, can list/download a specific episode or an entire season.
-- Handles fixed-URL players where episode changes happen through an internal API rather than the browser URL.
-- Accepts direct StreamIMDB embeds, IMDb title URLs, or bare IMDb IDs such as `tt0096895`.
-- Can search, download, convert, and mux matching subtitles such as Turkish (`--subtitle-lang tr`).
+- Accepts Vidora URLs, TMDB movie/TV pages, numeric TMDB IDs, and IMDb IDs. IMDb conversion needs the TMDB token described above.
+- Builds Vidora TV URLs from the TMDB ID and `--season` / `--episode` options.
 
 ## How It Works
 
@@ -67,14 +77,14 @@ Streamgrabber automates the entire video extraction and processing pipeline by a
 
 ```mermaid
 graph TD
-    A["Input URL\n(IMDb ID / Embed)"] --> B["Playwright Chromium\n(Network Interceptor)"]
+    A["Vidora URL\n(TMDb ID / Episode)"] --> B["Playwright Chromium\n(Network Interceptor)"]
     B --> C{"Captures Data"}
     
     C -- "HLS / M3U8" --> D["Video Downloader\n(streamlink / yt-dlp)"]
     C -- "VTT / SRT" --> E["Subtitle Processor"]
-    C -- "Episode APIs" --> F["Series Tracker\n(Navigates seasons)"]
+    C -- "TMDB episodes" --> F["Series Tracker\n(Navigates episodes)"]
     
-    F -.->|"Next Episode"| B
+    F -.->|"Next Episode URL"| B
     
     D --> G["ffsubsync\n(Audio Sync)"]
     E --> G
@@ -167,41 +177,43 @@ Installations from this repository expose `streamgrabber`. If your shell still r
 You can pass a direct embed URL:
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/movie/tt0096895'
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476'
+streamgrabber 'https://vidora.ac/movie/268'
+streamgrabber 'https://vidora.ac/tv/60059/1/1'
 ```
 
-You can also pass an IMDb title URL:
+You can also pass a numeric TMDB ID or TMDB title URL:
 
 ```bash
-streamgrabber 'https://www.imdb.com/title/tt0096895'
+streamgrabber 1623160
+streamgrabber 'https://www.themoviedb.org/movie/1623160'
 ```
 
-Or just the IMDb ID:
+For a TV show, provide a Vidora episode URL:
 
 ```bash
-streamgrabber tt0096895
+streamgrabber 'https://vidora.ac/tv/60059/1/2'
 ```
 
-For IMDb inputs, the tool resolves to the matching StreamIMDB embed automatically. For example:
-
-```text
-https://www.imdb.com/title/tt0096895
--> https://streamimdb.ru/embed/movie/tt0096895
-```
-
-### IMDb movie example
-
-List streams for Batman 1989 from IMDb:
+Or pass a TMDB TV page with the episode options:
 
 ```bash
-streamgrabber 'https://www.imdb.com/title/tt0096895' --list
+streamgrabber 'https://www.themoviedb.org/tv/60059' --season 1 --episode 2
+```
+
+IMDb inputs resolve through TMDB's `/find` endpoint and need the token described in [TMDB setup](#tmdb-setup).
+
+### TMDB movie example
+
+List streams for a movie by TMDB ID:
+
+```bash
+streamgrabber 'https://vidora.ac/movie/1623160' --list
 ```
 
 Download it with defaults:
 
 ```bash
-streamgrabber 'https://www.imdb.com/title/tt0096895'
+streamgrabber 'https://vidora.ac/movie/1623160'
 ```
 
 Defaults still apply:
@@ -218,15 +230,15 @@ Batman 1989.mkv
 ### List detected streams
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --list
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --list
 ```
 
-This prints the captured HLS URL, available quality variants, detected subtitles, source name, and planned output path.
+This prints the captured HLS URL, available quality variants, any subtitle requests seen, and the planned output path.
 
 ### Download without specifying quality or filename
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476'
+streamgrabber 'https://vidora.ac/tv/60059/1/1'
 ```
 
 Defaults:
@@ -241,7 +253,7 @@ Example automatic output name:
 Better Call Saul 2015 1-1.mkv
 ```
 
-For TV episode API mode, automatic names use clean season/episode format:
+For season downloads, filenames include the TMDB show ID and season/episode:
 
 ```text
 Better Call Saul 2015 S01E02.mkv
@@ -252,31 +264,31 @@ Better Call Saul 2015 S01E02.mkv
 This is equivalent to omitting `--quality`:
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --quality best
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --quality best
 ```
 
 ### Download a specific quality
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --quality 720
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --quality 720
 ```
 
 or:
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --quality 360
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --quality 360
 ```
 
 ### Manually choose output filename
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --quality 720 --output 'Better Call Saul S01E01.mkv'
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --quality 720 --output 'Better Call Saul S01E01.mkv'
 ```
 
 Short options also work:
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' -q 720 -o 'Better Call Saul S01E01.mkv'
+streamgrabber 'https://vidora.ac/tv/60059/1/1' -q 720 -o 'Better Call Saul S01E01.mkv'
 ```
 
 ### Short test download
@@ -284,46 +296,46 @@ streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' -q 720 -o 'Better Call 
 Useful before downloading a full episode:
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --quality 360 --duration 00:00:10 --output sample.mkv
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --quality 360 --duration 00:00:10 --output sample.mkv
 ```
 
 ### Print commands without downloading
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --print-command
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --print-command
 ```
 
 or:
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --commands
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --commands
 ```
 
 ## TV season / episode mode
 
-Some players keep the browser URL fixed while the user changes episode inside the player. For example:
+Vidora's TV URL includes the TMDB show ID, season, and episode:
 
 ```text
-https://streamimdb.ru/embed/tv/tt3032476
+https://vidora.ac/tv/60059/1/1
 ```
 
-The URL remains the same, but the player internally calls an API with `season` and `episode` parameters. `streamgrabber` supports this.
+`--season` and `--episode` can set or override those path values. The `--episodes` and `--all-episodes` options query TMDB and need a TMDB API credential.
 
 ### List all available seasons and episodes
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --episodes
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --episodes
 ```
 
 Example result:
 
 ```json
 {
-  "title": "Better Call Saul 2015",
+  "tmdb_id": 60059,
   "episodes": {
-    "1": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
-    "2": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
-    "6": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"]
+    "1": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    "2": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    "6": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
   }
 }
 ```
@@ -331,14 +343,13 @@ Example result:
 ### List one season
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes --list
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --season 1 --all-episodes --list
 ```
 
 Example:
 
 ```json
 {
-  "title": "Better Call Saul 2015",
   "season": 1,
   "episodes": [1,2,3,4,5,6,7,8,9,10]
 }
@@ -347,144 +358,62 @@ Example:
 ### Download one episode
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --episode 2
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --season 1 --episode 2
 ```
 
-Default output:
-
-```text
-Better Call Saul 2015 S01E02.mkv
-```
+The episode is requested from the Vidora URL built with these values. Without `--output`, its filename uses the title text reported by the player when available.
 
 ### Download one episode with quality
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --episode 2 --quality 720
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --season 1 --episode 2 --quality 720
 ```
 
 ### Download an entire season
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --season 1 --all-episodes
 ```
 
-Each episode download is retried on transient CDN/timeout failures. On retry, the tool asks the player API for a fresh signed stream URL before calling `streamlink` again.
-
-Useful retry controls:
-
-```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes --download-retries 5
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes --stop-on-error
-```
-
-By default, `--all-episodes` continues to the next episode after retries are exhausted and reports failed episode numbers at the end. Re-run the same command later to retry missing/failed files.
+The tool opens a separate Vidora URL for each episode so the player can request a fresh stream.
+`--download-retries N` retries failed episodes, and `--stop-on-error` stops after the first failure.
 
 This downloads every episode in S01 sequentially, generating filenames like:
 
 ```text
-Better Call Saul 2015 S01E01.mkv
-Better Call Saul 2015 S01E02.mkv
-Better Call Saul 2015 S01E03.mkv
+tmdb-60059-S01E01.mkv
+tmdb-60059-S01E02.mkv
+tmdb-60059-S01E03.mkv
 ...
-Better Call Saul 2015 S01E10.mkv
+tmdb-60059-S01E10.mkv
 ```
 
 ### Download an entire season at 720p
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes --quality 720
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --season 1 --all-episodes --quality 720
 ```
-
-### Download an entire season with Turkish subtitles
-
-```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes --quality 720 --subtitle-lang tr
-```
-
-For each episode, the tool checks player-provided default subtitles first. If none match the requested language, it searches OpenSubtitles, prefers subtitle releases that match the actual video release/source (for example `BluRay x264` over a high-download `WEBRip` subtitle), automatically syncs the subtitle to the downloaded video audio with `ffsubsync`, converts SRT to WebVTT when needed, and muxes it into the MKV.
 
 ### Download an entire season into a directory
 
 ```bash
 mkdir -p downloads/better-call-saul-s01
 
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --all-episodes --quality best --output downloads/better-call-saul-s01
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --season 1 --all-episodes --quality best --output downloads/better-call-saul-s01
 ```
 
 When `--output` is a directory path in season mode, every episode is saved there with an automatic filename.
 
 ## Subtitles
 
-Use `--subtitle-lang` / `--sub-lang` to download and mux a matching subtitle.
-
-Turkish movie example:
+For Vidora URLs, `--subtitle-lang` chooses a language in the player's Captions menu and captures the subtitle file requested by that selection. For example:
 
 ```bash
-streamgrabber 'https://www.imdb.com/title/tt0096895' --subtitle-lang tr
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --subtitle-lang tr --list
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --subtitle-lang tr
 ```
 
-Turkish TV episode example:
-
-```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --episode 2 --subtitle-lang tr
-```
-
-Subtitle sync is enabled by default. Useful controls:
-
-```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --episode 2 --subtitle-lang tr --no-sync-subtitles
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --season 1 --episode 2 --subtitle-lang tr --subtitle-offset -1.5
-```
-
-- `--no-sync-subtitles` disables `ffsubsync` and muxes the selected subtitle as-is.
-- `--subtitle-offset SECONDS` applies an extra fixed offset; negative values make subtitles earlier, positive values make them later.
-- `--subtitle-sync-max-duration SECONDS` limits ffsubsync analysis for short tests/debugging.
-
-Accepted Turkish values:
-
-```text
-tr
-tur
-turkish
-türkçe
-```
-
-How subtitle matching works:
-
-1. Extracts the IMDb ID from the input.
-2. Fetches the StreamIMDB/VaPlayer metadata for the selected movie or episode.
-3. Reads the actual upstream video release filename from `data.file_name`.
-4. Checks `default_subs` from the player API first and uses the requested language if available.
-5. If there is no matching default subtitle, searches the OpenSubtitles REST endpoint.
-6. For TV episodes, searches with `season` and `episode`.
-7. Scores candidates against the video release name, prioritizing sync-critical signals:
-   - source/release type: `BluRay`, `WEBRip`, `WEB-DL`, `HDTV`
-   - season/episode: `S01E02`
-   - codec: `x264`, `x265`
-   - resolution: `1080p`, `720p`
-   - title/year/release-group matches
-8. Uses download count only as a small tiebreaker/fallback, not as the main selector.
-9. Downloads the selected subtitle (`.gz` from OpenSubtitles when needed).
-10. Decodes the subtitle with the advertised encoding, e.g. `UTF-8` or `CP1254` for Turkish.
-11. Converts SRT to WebVTT.
-12. Runs `ffsubsync` against the downloaded video/audio to correct fixed offsets and framerate drift.
-13. Applies any extra `--subtitle-offset` requested by the user.
-14. Muxes the synced subtitle into the final `.mkv` as a subtitle stream.
-
-Verify subtitle muxing with:
-
-```bash
-ffprobe -v error -select_streams s -show_entries stream=index,codec_name,codec_type -of json 'output.mkv'
-```
-
-Expected subtitle stream:
-
-```json
-{
-  "codec_name": "webvtt",
-  "codec_type": "subtitle"
-}
-```
+Language aliases such as `tr`, `tur`, and `turkish` are accepted. When downloading, the subtitle is synchronized to the video audio with `ffsubsync` by default; use `--no-sync-subtitles` to skip synchronization. `--subtitle-offset` applies an additional timing adjustment.
 
 ## Downloader options
 
@@ -497,7 +426,7 @@ streamlink
 Use `yt-dlp` instead:
 
 ```bash
-streamgrabber 'https://streamimdb.ru/embed/tv/tt3032476' --downloader yt-dlp --output video.mkv
+streamgrabber 'https://vidora.ac/tv/60059/1/1' --downloader yt-dlp --output video.mkv
 ```
 
 For most captured HLS streams, `streamlink` is the recommended default.
@@ -532,15 +461,14 @@ Normal capture mode:
 4. Uses the best source name it finds.
 5. Falls back to useful title text if needed.
 
-TV episode API mode:
+Season downloads:
 
-- Uses the show title from the API.
-- Adds `SxxExx` automatically.
+- Use `tmdb-{id}-SxxExx.mkv` filenames.
 
 Example:
 
 ```text
-Better Call Saul 2015 S01E02.mkv
+tmdb-60059-S01E02.mkv
 ```
 
 ## Verified sample
@@ -548,30 +476,10 @@ Better Call Saul 2015 S01E02.mkv
 The URL below was verified during development:
 
 ```text
-https://streamimdb.ru/embed/tv/tt3032476
+https://vidora.ac/tv/60059/1/1
 ```
 
-Verified behavior:
-
-- HLS master playlist captured
-- Variants found: 360p and 720p
-- Best quality is selected by default
-- S01 episode list detected
-- S01E02 short sample downloaded and muxed
-- Turkish subtitle search/download/mux verified with `--subtitle-lang tr`
-- Subtitle release matching verified: BluRay video prefers BluRay subtitle over high-download WEBRip/NF subtitle
-- Automatic subtitle sync path verified with `ffsubsync`
-- `ffprobe` confirmed video/audio/subtitle streams
-
-Sample `ffprobe` result from a short S01E02 test:
-
-```text
-Video: 640x360
-Audio: AAC
-Subtitle: WebVTT
-Duration: ~5s
-Container: MKV
-```
+Verified behavior: the movie and TV player flows both captured HLS. TV capture now waits for Vidora's delayed fallback, selects its master playlist rather than the trailing audio-only playlist, and can capture a selected VTT subtitle. A short TV download produced H.264 video, AAC audio, and a WebVTT subtitle stream; full-length downloads and automatic subtitle sync were not part of this check.
 
 ## Development
 
@@ -586,11 +494,12 @@ pytest -q
 Expected at the time of writing:
 
 ```text
-39 passed
+56 passed
 ```
 
 ## Notes
 
-- Signed `.m3u8` URLs can expire, so the tool fetches fresh episode stream URLs immediately before downloading.
+- This product uses the TMDB API but is not endorsed or certified by TMDB. See TMDB's [find by external ID guide](https://developer.themoviedb.org/docs/finding-data).
+- Signed stream URLs can expire, so run the capture again to obtain a fresh URL before downloading.
 - DRM-protected streams are not supported.
 - Use this tool only for content you are authorized to access and download.

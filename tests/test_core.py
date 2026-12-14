@@ -3,8 +3,16 @@ import pytest
 
 from streamgrabber.exceptions import MissingDependencyError
 from streamgrabber.manifest import parse_master_playlist, choose_variant
-from streamgrabber.downloader import build_ytdlp_command, build_streamlink_command, run_command, run_command_with_retries
+from streamgrabber.downloader import (
+    as_streamlink_hls_url,
+    build_ytdlp_command,
+    build_streamlink_command,
+    run_command,
+    run_command_with_retries,
+)
 from streamgrabber.muxer import build_ffmpeg_mux_command, mux
+from streamgrabber.models import Capture
+from streamgrabber.cli import select_hls
 
 
 def test_parse_master_playlist_extracts_variants():
@@ -76,6 +84,40 @@ def test_streamlink_command_preserves_headers_and_duration():
         "https://cdn.example/master.m3u8",
         "720p",
     ]
+
+
+def test_as_streamlink_hls_url_forces_hls_protocol():
+    assert as_streamlink_hls_url("https://cdn.example/video.m3u8?sig=abc") == (
+        "hls://https://cdn.example/video.m3u8?sig=abc"
+    )
+
+
+def test_select_hls_prefers_successful_vidora_tv_fallback_manifest():
+    initial = Capture(
+        url="https://totallyacdn.fun/cdn/hls/show.m3u8?sign=abc",
+        kind="hls",
+        response_headers={"content-type": "application/vnd.apple.mpegurl"},
+        response_status=200,
+    )
+    fallback = Capture(
+        url="https://route.transcode.cfd/m3u8-proxy.m3u8?token=abc",
+        kind="hls",
+        response_headers={"content-type": "application/vnd.apple.mpegurl"},
+        response_status=200,
+        manifest_text="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1280x720\nvideo.m3u8\n",
+    )
+    audio_child = Capture(
+        url="https://route.transcode.cfd/index-v1-a1.m3u8?token=abc",
+        kind="hls",
+        response_headers={"content-type": "application/vnd.apple.mpegurl"},
+        response_status=200,
+        manifest_text="#EXTM3U\n#EXTINF:6.0,\nseg-a1.ts\n",
+    )
+    assert select_hls([initial, fallback, audio_child], "https://vidora.ac/tv/60059/1/1") is fallback
+    assert select_hls([initial, fallback, audio_child], "https://vidora.ac/movie/1623160") is initial
+    assert as_streamlink_hls_url("hls://https://cdn.example/video.m3u8") == (
+        "hls://https://cdn.example/video.m3u8"
+    )
 
 
 def test_ffmpeg_mux_embeds_webvtt_when_subtitle_exists():

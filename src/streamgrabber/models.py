@@ -25,6 +25,8 @@ class Capture:
     kind: str
     headers: dict[str, str] = field(default_factory=dict)
     response_headers: dict[str, str] = field(default_factory=dict)
+    response_status: int | None = None
+    manifest_text: str | None = None
     source_url: str | None = None
     page_title: str | None = None
 

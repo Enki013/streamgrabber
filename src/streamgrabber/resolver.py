@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-import json
 import re
+from collections.abc import Callable
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
 
+from .tmdb import find_tmdb_title
+
+VIDORA_BASE = "https://vidora.ac"
 IMDB_ID_RE = re.compile(r"tt\d{7,10}", re.I)
-DEFAULT_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
-STREAMIMDB_BASE = "https://streamimdb.ru/embed"
+VIDORA_MOVIE_RE = re.compile(r"^/movie/(\d+)/?$")
+VIDORA_TV_RE = re.compile(r"^/tv/(\d+)(?:/(\d+)/(\d+))?/?$")
 
 
 def extract_imdb_id(value: str) -> str | None:
@@ -15,54 +17,99 @@ def extract_imdb_id(value: str) -> str | None:
     return match.group(0).lower() if match else None
 
 
-def streamimdb_url(imdb_id: str, media_type: str = "movie") -> str:
-    media = "tv" if media_type == "tv" else "movie"
-    return f"{STREAMIMDB_BASE}/{media}/{imdb_id}"
+def vidora_url(tmdb_id: int | str, media_type: str = "movie", season: int = 1, episode: int = 1) -> str:
+    if media_type == "tv":
+        return f"{VIDORA_BASE}/tv/{tmdb_id}/{season}/{episode}"
+    return f"{VIDORA_BASE}/movie/{tmdb_id}"
 
 
-def resolve_imdb_media_type(imdb_id: str) -> str:
-    """Return StreamIMDB media type for an IMDb title id.
-
-    playimdb.com used to redirect IMDb inputs to StreamIMDB, but that service is
-    gone. IMDb's suggestion endpoint is lightweight and exposes qid values like
-    `movie` and `tvSeries`, which is enough to choose /embed/movie or /embed/tv.
-    If IMDb metadata is unavailable, fall back to movie so bare IDs still produce
-    a valid deterministic StreamIMDB URL; users can always pass /embed/tv/...
-    directly for TV.
-    """
-    url = f"https://v2.sg.media-imdb.com/suggestion/t/{imdb_id}.json"
-    req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"})
-    with urlopen(req, timeout=15) as res:
-        payload = json.loads(res.read().decode("utf-8", "replace"))
-
-    for item in payload.get("d") or []:
-        if str(item.get("id", "")).lower() != imdb_id.lower():
-            continue
-        qid = str(item.get("qid") or item.get("q") or "").lower()
-        if "tv" in qid or "series" in qid:
-            return "tv"
-        return "movie"
-
-    return "movie"
+def parse_vidora_url(url: str) -> tuple[str, int, int | None, int | None] | None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host != "vidora.ac" and not host.endswith(".vidora.ac"):
+        return None
+    movie = VIDORA_MOVIE_RE.fullmatch(parsed.path)
+    if movie:
+        return "movie", int(movie.group(1)), None, None
+    tv = VIDORA_TV_RE.fullmatch(parsed.path)
+    if tv:
+        tmdb_id, season, episode = tv.groups()
+        return "tv", int(tmdb_id), int(season or 1), int(episode or 1)
+    return None
 
 
-def normalize_input_url(value: str, media_type_resolver=resolve_imdb_media_type) -> str:
+def _normalize_vidora_url(url: str, season: int | None, episode: int | None) -> str | None:
+    path = urlparse(url).path
+    movie = VIDORA_MOVIE_RE.fullmatch(path)
+    if movie:
+        return vidora_url(movie.group(1))
+    tv = VIDORA_TV_RE.fullmatch(path)
+    if tv:
+        tmdb_id, path_season, path_episode = tv.groups()
+        return vidora_url(
+            tmdb_id,
+            "tv",
+            season if season is not None else int(path_season or 1),
+            episode if episode is not None else int(path_episode or 1),
+        )
+    return None
+
+
+def _normalize_tmdb_web_url(url: str, season: int | None, episode: int | None) -> str | None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host != "themoviedb.org" and not host.endswith(".themoviedb.org"):
+        return None
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 2 and parts[0] in {"movie", "tv"}:
+        id_match = re.match(r"^(\d+)(?:-|$)", parts[1])
+        if not id_match:
+            return None
+        tmdb_id = id_match.group(1)
+        if parts[0] == "movie":
+            return vidora_url(tmdb_id)
+        return vidora_url(
+            tmdb_id,
+            "tv",
+            season if season is not None else 1,
+            episode if episode is not None else 1,
+        )
+    return None
+
+
+def normalize_input_url(
+    value: str,
+    *,
+    season: int | None = None,
+    episode: int | None = None,
+    tmdb_match_resolver: Callable[[str], tuple[str, int]] = find_tmdb_title,
+) -> str:
     raw = value.strip()
     parsed = urlparse(raw)
-    host = parsed.netloc.lower()
+    host = (parsed.hostname or "").lower()
 
-    if host.endswith("streamimdb.ru"):
-        return raw
+    if host == "vidora.ac" or host.endswith(".vidora.ac"):
+        normalized = _normalize_vidora_url(raw, season, episode)
+        return normalized or raw
+
+    normalized_tmdb = _normalize_tmdb_web_url(raw, season, episode)
+    if normalized_tmdb:
+        return normalized_tmdb
+
+    if raw.isdigit():
+        return vidora_url(raw)
 
     imdb_id = extract_imdb_id(raw)
-    if not imdb_id:
-        return raw
-
-    if not parsed.scheme or host.endswith("imdb.com") or host.endswith("playimdb.com"):
-        try:
-            media_type = media_type_resolver(imdb_id)
-        except Exception:
-            media_type = "movie"
-        return streamimdb_url(imdb_id, media_type)
-
+    legacy_streamimdb = host == "streamimdb.ru" or host.endswith(".streamimdb.ru")
+    is_imdb_input = (
+        not parsed.scheme
+        or host == "imdb.com"
+        or host.endswith(".imdb.com")
+        or host == "playimdb.com"
+        or host.endswith(".playimdb.com")
+        or legacy_streamimdb
+    )
+    if imdb_id and is_imdb_input:
+        media_type, tmdb_id = tmdb_match_resolver(imdb_id)
+        return vidora_url(tmdb_id, media_type, season or 1, episode or 1)
     return raw

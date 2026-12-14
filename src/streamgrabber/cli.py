@@ -15,13 +15,22 @@ from rich.table import Table
 
 from .detector import capture_streams
 from .doctor import check_url_like, run_doctor_checks
-from .downloader import build_streamlink_command, build_ytdlp_command, ensure_parent, run_command, run_command_with_retries
+from .downloader import (
+    as_streamlink_hls_url,
+    build_streamlink_command,
+    build_ytdlp_command,
+    ensure_parent,
+    run_command,
+    run_command_with_retries,
+)
 from .exceptions import MissingDependencyError, StreamUnavailableError, ensure_binary_available, get_platform_doctor_tip
 from .manifest import choose_variant, parse_master_playlist
 from .models import Capture, DEFAULT_USER_AGENT
 from .muxer import mux
 from .naming import output_path_from_title
 from .resolver import extract_imdb_id, normalize_input_url
+from .resolver import parse_vidora_url
+from .tmdb import tv_seasons_and_episodes
 from .subtitles import (
     choose_best_subtitle,
     choose_default_subtitle,
@@ -72,8 +81,23 @@ def quality_for_streamlink(requested: str, selected_height: int | None) -> str:
     return requested
 
 
-def select_hls(captures: list[Capture]) -> Capture | None:
-    return next((c for c in captures if c.kind == "hls"), None)
+def select_hls(captures: list[Capture], page_url: str | None = None) -> Capture | None:
+    candidates = [c for c in captures if c.kind == "hls"]
+    vidora_info = parse_vidora_url(page_url) if page_url else None
+    if vidora_info and vidora_info[0] == "tv":
+        # Vidora TV retries through an alternate proxy after its first CDN fails.
+        # Prefer the fallback master playlist, not its later audio-only child playlist.
+        fallback = [
+            c for c in candidates
+            if c.response_status and c.response_status < 400
+            and "mpegurl" in c.response_headers.get("content-type", "").lower()
+            and "totallyacdn.fun" not in c.url.lower()
+            and c.manifest_text
+            and parse_master_playlist(c.manifest_text, c.url)
+        ]
+        if fallback:
+            return fallback[-1]
+    return candidates[0] if candidates else None
 
 
 def print_summary(summary: dict) -> None:
@@ -91,10 +115,10 @@ def main(
     duration: str | None = typer.Option(None, "--duration", help="Limit segmented download duration, e.g. 00:00:30"),
     headed: bool = typer.Option(False, "--headed", help="Show browser window instead of headless"),
     no_fallback: bool = typer.Option(False, "--no-fallback", help="Do not retry with a visible automated browser if headless capture is blocked"),
-    episodes: bool = typer.Option(False, "--episodes", help="List available seasons/episodes when supported"),
-    season: int | None = typer.Option(None, "--season", help="TV season number for supported players"),
-    episode: int | None = typer.Option(None, "--episode", help="TV episode number for supported players"),
-    all_episodes: bool = typer.Option(False, "--all-episodes", help="Download all episodes in --season when supported"),
+    episodes: bool = typer.Option(False, "--episodes", help="List Vidora TV episodes (needs a TMDB API credential)"),
+    season: int | None = typer.Option(None, "--season", help="TV season number; used to build a Vidora episode URL"),
+    episode: int | None = typer.Option(None, "--episode", help="TV episode number; used to build a Vidora episode URL"),
+    all_episodes: bool = typer.Option(False, "--all-episodes", help="Download every episode in --season (needs a TMDB API credential)"),
     subtitle_lang: str | None = typer.Option(None, "--subtitle-lang", "--sub-lang", help="Download and mux best matching subtitle language, e.g. tr/tur/turkish"),
     imdb: str | None = typer.Option(None, "--imdb", help="IMDb ID (e.g. tt0096895) for OpenSubtitles lookup in direct page URL mode"),
     sync_subtitles: bool = typer.Option(True, "--sync-subtitles/--no-sync-subtitles", help="Auto-sync downloaded subtitles to the video audio with ffsubsync"),
@@ -116,7 +140,7 @@ def main(
             raise typer.Exit(2)
     original_url = url
     try:
-        url = normalize_input_url(url)
+        url = normalize_input_url(url, season=season, episode=episode)
     except Exception as exc:
         console.print(f"[red]Could not resolve input URL:[/red] {original_url}")
         console.print(str(exc))
@@ -132,7 +156,30 @@ def main(
     try:
         if url != original_url:
             console.print(f"[cyan]Resolved:[/cyan] {original_url} -> {url}")
-        if episodes or season is not None or episode is not None or all_episodes or "/embed/movie/" in url or "/embed/tv/" in url:
+        vidora_info = parse_vidora_url(url)
+        if vidora_info and (episodes or all_episodes):
+            run_vidora_episode_mode(
+                vidora_info,
+                episodes=episodes,
+                season=season,
+                quality=quality,
+                output=output,
+                downloader=downloader,
+                duration=duration,
+                headed=headed,
+                no_fallback=no_fallback,
+                timeout=timeout,
+                list_only=list_only,
+                print_command=print_command,
+                download_retries=download_retries,
+                stop_on_error=stop_on_error,
+                subtitle_lang=subtitle_lang,
+                sync_subtitles=sync_subtitles,
+                subtitle_offset=subtitle_offset,
+                subtitle_sync_max_duration=subtitle_sync_max_duration,
+            )
+            return
+        if not vidora_info and (episodes or season is not None or episode is not None or all_episodes or "/embed/movie/" in url or "/embed/tv/" in url):
             run_vaplayer_mode(url, episodes, season, episode, all_episodes, quality, output, duration, print_command, list_only, subtitle_lang, sync_subtitles, subtitle_offset, subtitle_sync_max_duration, download_retries, stop_on_error)
             return
         asyncio.run(
@@ -159,6 +206,96 @@ def main(
         raise typer.Exit(1)
     except StreamUnavailableError as exc:
         console.print(f"[bold red]Stream unavailable:[/bold red] {exc}")
+        raise typer.Exit(1)
+
+
+def run_vidora_episode_mode(
+    vidora_info: tuple[str, int, int | None, int | None],
+    *,
+    episodes: bool,
+    season: int | None,
+    quality: str,
+    output: Path | None,
+    downloader: str,
+    duration: str | None,
+    headed: bool,
+    no_fallback: bool,
+    timeout: int,
+    list_only: bool,
+    print_command: bool,
+    download_retries: int,
+    stop_on_error: bool,
+    subtitle_lang: str | None,
+    sync_subtitles: bool,
+    subtitle_offset: float,
+    subtitle_sync_max_duration: int | None,
+) -> None:
+    media_type, tmdb_id, _, _ = vidora_info
+    if media_type != "tv":
+        console.print("[red]Season/episode options require a Vidora TV URL.[/red]")
+        raise typer.Exit(2)
+    try:
+        available = tv_seasons_and_episodes(tmdb_id)
+    except RuntimeError as exc:
+        console.print(f"[red]Could not list TMDB episodes:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    if episodes:
+        print_summary({"tmdb_id": tmdb_id, "episodes": available})
+        return
+    if season is None:
+        console.print("[red]--all-episodes requires --season N[/red]")
+        raise typer.Exit(2)
+    season_episodes = available.get(str(season), [])
+    if list_only:
+        print_summary({"tmdb_id": tmdb_id, "season": season, "episodes": season_episodes})
+        return
+    if not season_episodes:
+        console.print(f"[red]TMDB has no episodes listed for season {season}.[/red]")
+        raise typer.Exit(1)
+
+    target_dir = output if output and output.suffix == "" else Path.cwd()
+    failures: list[int] = []
+    for episode_number in season_episodes:
+        episode_url = f"https://vidora.ac/tv/{tmdb_id}/{season}/{episode_number}"
+        output_path = target_dir / f"tmdb-{tmdb_id}-S{season:02d}E{episode_number:02d}.mkv"
+        last_error: Exception | None = None
+        for attempt in range(1, download_retries + 1):
+            try:
+                asyncio.run(
+                    _main(
+                        episode_url,
+                        False,
+                        print_command,
+                        quality,
+                        output_path,
+                        downloader,
+                        duration,
+                        headed,
+                        no_fallback,
+                        timeout,
+                        subtitle_lang,
+                        sync_subtitles,
+                        subtitle_offset,
+                        subtitle_sync_max_duration,
+                    )
+                )
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = exc
+                if attempt < download_retries:
+                    console.print(
+                        f"[yellow]S{season:02d}E{episode_number:02d} failed on attempt "
+                        f"{attempt}/{download_retries}; retrying Vidora capture...[/yellow]"
+                    )
+        if last_error:
+            failures.append(episode_number)
+            console.print(f"[red]Episode S{season:02d}E{episode_number:02d} failed:[/red] {last_error}")
+            if stop_on_error:
+                break
+    if failures:
+        console.print("[yellow]Episodes failed:[/yellow] " + ", ".join(map(str, failures)))
         raise typer.Exit(1)
 
 
@@ -479,12 +616,18 @@ async def _main(
     subtitle_sync_max_duration: int | None = None,
 ) -> None:
     console.print("[cyan]Capturing stream URLs with Playwright...[/cyan]")
-    captures = await capture_streams(url, timeout_ms=timeout, headless=not headed, user_agent=DEFAULT_USER_AGENT)
-    hls = select_hls(captures)
+    captures = await capture_streams(
+        url, timeout_ms=timeout, headless=not headed, user_agent=DEFAULT_USER_AGENT,
+        subtitle_lang=subtitle_lang,
+    )
+    hls = select_hls(captures, url)
     if not hls and not headed and not no_fallback:
         console.print("[yellow]Headless capture did not find a stream; retrying with an automated browser window...[/yellow]")
-        captures = await capture_streams(url, timeout_ms=timeout, headless=False, user_agent=DEFAULT_USER_AGENT)
-        hls = select_hls(captures)
+        captures = await capture_streams(
+            url, timeout_ms=timeout, headless=False, user_agent=DEFAULT_USER_AGENT,
+            subtitle_lang=subtitle_lang,
+        )
+        hls = select_hls(captures, url)
     if not hls:
         console.print("[red]No HLS/m3u8 stream captured.[/red]")
         console.print(
@@ -498,7 +641,10 @@ async def _main(
     manifest_text = fetch_text(hls.url, user_agent=user_agent, referer=referer)
     variants = parse_master_playlist(manifest_text, hls.url)
     selected = choose_variant(variants, quality)
-    subtitles = [c for c in captures if c.kind in {"vtt", "srt"}]
+    subtitles = [
+        c for c in captures
+        if c.kind in {"vtt", "srt"} and "thumbnail" not in c.url.lower()
+    ]
     subtitle = subtitles[0] if subtitles else None
     page_title = hls.page_title or ""
     out = output or output_path_from_title(page_title, Path.cwd())
@@ -520,14 +666,22 @@ async def _main(
         return
 
     streamlink_quality = quality_for_streamlink(quality, selected.height if selected else None)
+    # Keep Vidora's master playlist intact: its variant playlists can omit the
+    # separate audio group, while Streamlink can select quality and mux audio
+    # correctly when it receives the master playlist.
+    selected_url = hls.url if parse_vidora_url(url) else (selected.url if selected else hls.url)
     if downloader == "yt-dlp":
-        cmd = build_ytdlp_command(url=hls.url, output=str(out), user_agent=user_agent, referer=referer)
+        cmd = build_ytdlp_command(url=selected_url, output=str(out), user_agent=user_agent, referer=referer)
         if print_command:
             console.print(" ".join(shlex_quote(x) for x in cmd))
             return
         ensure_binary_available("yt-dlp")
         ensure_parent(out)
-        run_command(cmd)
+        try:
+            run_command(cmd)
+        except subprocess.CalledProcessError as exc:
+            console.print("[red]yt-dlp could not download this stream; see its diagnostic above.[/red]")
+            raise typer.Exit(1) from exc
         return
 
     with tempfile.TemporaryDirectory(prefix="streamgrabber-") as tmp:
@@ -535,7 +689,7 @@ async def _main(
         video_ts = tmpdir / "video.ts"
         sub_path = tmpdir / ("subtitle.vtt" if subtitle and subtitle.kind == "vtt" else "subtitle.srt") if subtitle else None
         sl_cmd = build_streamlink_command(
-            url=hls.url,
+            url=as_streamlink_hls_url(selected_url),
             quality=streamlink_quality,
             output=str(video_ts),
             user_agent=user_agent,
@@ -554,7 +708,14 @@ async def _main(
         ensure_binary_available("ffmpeg")
         ensure_parent(out)
         console.print(f"[green]Downloading {streamlink_quality} with streamlink[/green]")
-        run_command(sl_cmd)
+        try:
+            run_command(sl_cmd)
+        except subprocess.CalledProcessError as exc:
+            console.print(
+                "[red]Streamlink could not download this stream. It may be protected or unavailable; "
+                "see the diagnostic above.[/red]"
+            )
+            raise typer.Exit(1) from exc
         if subtitle_lang and imdb_id:
             sub_path = _resolve_and_prepare_subtitle(
                 video_ts,
@@ -570,6 +731,21 @@ async def _main(
         elif subtitle and sub_path:
             console.print("[green]Downloading subtitle[/green]")
             fetch_file(subtitle.url, sub_path, user_agent=user_agent, referer=subtitle.referer or referer)
+            try:
+                if sync_subtitles:
+                    console.print("[green]Syncing subtitles[/green] with video audio via ffsubsync")
+                elif subtitle_offset:
+                    console.print(f"[green]Applying subtitle offset[/green] {subtitle_offset:+.3f}s")
+                sub_path = prepare_subtitle_for_mux(
+                    video_ts,
+                    sub_path,
+                    tmpdir / ("subtitle-synced.vtt" if subtitle.kind == "vtt" else "subtitle-synced.srt"),
+                    sync=sync_subtitles,
+                    offset_seconds=subtitle_offset,
+                    max_duration_seconds=subtitle_sync_max_duration,
+                )
+            except Exception as exc:
+                console.print(f"[yellow]Subtitle sync failed; using unsynced subtitle:[/yellow] {exc}")
         console.print("[green]Muxing MKV with ffmpeg[/green]")
         mux(str(video_ts), str(sub_path) if sub_path else None, str(out))
         console.print(f"[bold green]Saved:[/bold green] {out}")

@@ -54,6 +54,11 @@ def build_streamlink_command(
     return cmd
 
 
+def as_streamlink_hls_url(url: str) -> str:
+    """Tell Streamlink to use its HLS protocol handler for a captured playlist."""
+    return url if url.startswith("hls://") else f"hls://{url}"
+
+
 def run_command(cmd: list[str]) -> None:
     if not cmd:
         return

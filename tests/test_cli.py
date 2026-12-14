@@ -8,6 +8,7 @@ runner = CliRunner()
 
 
 def test_movie_without_stream_urls_exits_gracefully_without_index_error(monkeypatch):
+    monkeypatch.setattr("streamgrabber.cli.normalize_input_url", lambda value, **kwargs: value)
     monkeypatch.setattr(
         "streamgrabber.cli.episode_info",
         lambda media_id, media_type, season=None, episode=None: EpisodeInfo(
@@ -28,6 +29,7 @@ def test_movie_without_stream_urls_exits_gracefully_without_index_error(monkeypa
 
 
 def test_tv_embed_without_episode_options_does_not_invoke_playwright(monkeypatch):
+    monkeypatch.setattr("streamgrabber.cli.normalize_input_url", lambda value, **kwargs: value)
     called = False
 
     async def fake_capture(*args, **kwargs):
@@ -45,6 +47,7 @@ def test_tv_embed_without_episode_options_does_not_invoke_playwright(monkeypatch
 
 
 def test_tv_embed_with_list_and_no_season_prints_episodes(monkeypatch):
+    monkeypatch.setattr("streamgrabber.cli.normalize_input_url", lambda value, **kwargs: value)
     monkeypatch.setattr(
         "streamgrabber.cli.episode_info",
         lambda media_id, media_type, season=None, episode=None: EpisodeInfo(
@@ -65,6 +68,7 @@ def test_tv_embed_with_list_and_no_season_prints_episodes(monkeypatch):
 
 
 def test_tv_episode_without_stream_urls_exits_gracefully_without_index_error(monkeypatch):
+    monkeypatch.setattr("streamgrabber.cli.normalize_input_url", lambda value, **kwargs: value)
     monkeypatch.setattr(
         "streamgrabber.cli.episode_info",
         lambda media_id, media_type, season=None, episode=None: EpisodeInfo(

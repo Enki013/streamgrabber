@@ -14,7 +14,7 @@ def tmdb_get(path: str, *, params: dict[str, str] | None = None) -> dict:
     token = os.getenv("TMDB_API_READ_ACCESS_TOKEN", "").strip()
     api_key = os.getenv("TMDB_API_KEY", "").strip()
     query = dict(params or {})
-    headers = {"Accept": "application/json", "User-Agent": "streamgrabber/0.1.1"}
+    headers = {"Accept": "application/json", "User-Agent": "streamgrabber/0.2.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     elif api_key:
